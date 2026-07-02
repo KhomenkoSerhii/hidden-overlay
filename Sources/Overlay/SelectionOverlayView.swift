@@ -51,16 +51,25 @@ struct SelectionOverlayView: View {
 
                 // Scan button — always visible
                 Button(action: {
-                    model.selectionRect = hasSelection ? selRect : .zero
+                    model.commitSelection(hasSelection ? selRect : .zero)
                     onScan()
                 }) {
-                    Label("Scan", systemImage: "viewfinder")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(hasSelection ? Color.blue : Color.blue.opacity(0.5))
-                        .cornerRadius(8)
+                    HStack(spacing: 8) {
+                        Label("Scan", systemImage: "viewfinder")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text("⏎")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.2))
+                            .cornerRadius(4)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(hasSelection ? Color.blue : Color.blue.opacity(0.5))
+                    .cornerRadius(8)
                 }
                 .buttonStyle(.plain)
                 .shadow(radius: 4)
@@ -92,15 +101,15 @@ struct SelectionOverlayView: View {
                     }
 
                     // Corner handles
-                    handle(at: CGPoint(x: selLeft,  y: selTop))
-                    handle(at: CGPoint(x: selRight, y: selTop))
-                    handle(at: CGPoint(x: selLeft,  y: selBottom))
-                    handle(at: CGPoint(x: selRight, y: selBottom))
+                    handle(at: CGPoint(x: selLeft,  y: selTop),    size: 14)
+                    handle(at: CGPoint(x: selRight, y: selTop),    size: 14)
+                    handle(at: CGPoint(x: selLeft,  y: selBottom), size: 14)
+                    handle(at: CGPoint(x: selRight, y: selBottom), size: 14)
                     // Edge handles
-                    handle(at: CGPoint(x: midX,    y: selTop),    size: 8)
-                    handle(at: CGPoint(x: midX,    y: selBottom), size: 8)
-                    handle(at: CGPoint(x: selLeft,  y: midY),     size: 8)
-                    handle(at: CGPoint(x: selRight, y: midY),     size: 8)
+                    handle(at: CGPoint(x: midX,    y: selTop),    size: 9)
+                    handle(at: CGPoint(x: midX,    y: selBottom), size: 9)
+                    handle(at: CGPoint(x: selLeft,  y: midY),     size: 9)
+                    handle(at: CGPoint(x: selRight, y: midY),     size: 9)
 
                 }
 
@@ -113,7 +122,7 @@ struct SelectionOverlayView: View {
                         Text("Drag to select area")
                             .font(.system(size: 14))
                             .foregroundColor(.white.opacity(0.7))
-                        Text("Esc to cancel")
+                        Text("Right-click or Enter to scan · Esc to cancel")
                             .font(.system(size: 11))
                             .foregroundColor(.white.opacity(0.4))
                     }
@@ -143,11 +152,24 @@ struct SelectionOverlayView: View {
                             selLeft = l; selTop = t; selRight = r; selBottom = b
                         }
                         hasSelection = selW > 5 && selH > 5
+                        model.commitSelection(hasSelection ? selRect : .zero)
                         dragMode = .none
                         prevTranslation = .zero
                     }
             )
-            .onAppear  { NSCursor.crosshair.push() }
+            .onContinuousHover(coordinateSpace: .named("overlay")) { phase in
+                guard dragMode == .none else { return }
+                switch phase {
+                case .active(let p):
+                    cursor(for: pickMode(at: p, geo: geo)).set()
+                case .ended:
+                    NSCursor.crosshair.set()
+                }
+            }
+            .onAppear {
+                NSCursor.crosshair.push()
+                restoreSelection(in: geo.size)
+            }
             .onDisappear { NSCursor.pop() }
         }
         .ignoresSafeArea()
@@ -157,6 +179,11 @@ struct SelectionOverlayView: View {
 
     private func pickMode(at p: CGPoint, geo: GeometryProxy) -> DragMode {
         guard hasSelection else { return .draw }
+        // Ctrl + drag anywhere: resize from the corner nearest to the cursor,
+        // no need to hit a small handle precisely
+        if NSEvent.modifierFlags.contains(.control) {
+            return nearestCorner(to: p)
+        }
         let t = handleTol
         // Corners
         if near(p, CGPoint(x: selLeft,  y: selTop))    { return .topLeft }
@@ -178,6 +205,18 @@ struct SelectionOverlayView: View {
 
     private func near(_ a: CGPoint, _ b: CGPoint) -> Bool {
         abs(a.x - b.x) < handleTol && abs(a.y - b.y) < handleTol
+    }
+
+    private func nearestCorner(to p: CGPoint) -> DragMode {
+        let corners: [(DragMode, CGPoint)] = [
+            (.topLeft,     CGPoint(x: selLeft,  y: selTop)),
+            (.topRight,    CGPoint(x: selRight, y: selTop)),
+            (.bottomLeft,  CGPoint(x: selLeft,  y: selBottom)),
+            (.bottomRight, CGPoint(x: selRight, y: selBottom)),
+        ]
+        return corners.min { a, b in
+            hypot(a.1.x - p.x, a.1.y - p.y) < hypot(b.1.x - p.x, b.1.y - p.y)
+        }!.0
     }
 
     private func apply(_ v: DragGesture.Value, geo: GeometryProxy) {
@@ -232,15 +271,49 @@ struct SelectionOverlayView: View {
     @ViewBuilder
     private func handle(at pt: CGPoint, size: CGFloat = 10) -> some View {
         Circle()
-            .fill(Color.white)
+            .fill(Color.blue)
             .frame(width: size, height: size)
-            .overlay(Circle().strokeBorder(Color.blue, lineWidth: 1.5))
-            .shadow(color: .black.opacity(0.35), radius: 2)
+            .overlay(Circle().strokeBorder(Color.white, lineWidth: 2))
+            .shadow(color: .black.opacity(0.6), radius: 3)
             .position(pt)
             .allowsHitTesting(false)
     }
 
     // MARK: - Helpers
+
+    /// Restore the previous session's selection so the user can re-scan the same area.
+    private func restoreSelection(in size: CGSize) {
+        let r = model.selectionRect
+        guard r.width > 5, r.height > 5 else { return }
+        selLeft   = clamp(r.minX, lo: 0, hi: size.width)
+        selTop    = clamp(r.minY, lo: 0, hi: size.height)
+        selRight  = clamp(r.maxX, lo: 0, hi: size.width)
+        selBottom = clamp(r.maxY, lo: 0, hi: size.height)
+        hasSelection = selW > 5 && selH > 5
+    }
+
+    private func cursor(for mode: DragMode) -> NSCursor {
+        if #available(macOS 15.0, *) {
+            switch mode {
+            case .topLeft:     return .frameResize(position: .topLeft, directions: .all)
+            case .topRight:    return .frameResize(position: .topRight, directions: .all)
+            case .bottomLeft:  return .frameResize(position: .bottomLeft, directions: .all)
+            case .bottomRight: return .frameResize(position: .bottomRight, directions: .all)
+            case .top:         return .frameResize(position: .top, directions: .all)
+            case .bottom:      return .frameResize(position: .bottom, directions: .all)
+            case .left:        return .frameResize(position: .left, directions: .all)
+            case .right:       return .frameResize(position: .right, directions: .all)
+            case .move:        return .openHand
+            case .none, .draw: return .crosshair
+            }
+        }
+        switch mode {
+        case .left, .right:  return .resizeLeftRight
+        case .top, .bottom:  return .resizeUpDown
+        case .move:          return .openHand
+        default:             return .crosshair
+        }
+    }
 
     private func clamp(_ v: CGFloat, lo: CGFloat, hi: CGFloat) -> CGFloat {
         Swift.max(lo, Swift.min(hi, v))
