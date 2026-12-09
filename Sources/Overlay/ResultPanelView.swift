@@ -5,12 +5,6 @@ import AppKit
 struct ResultPanelView: View {
     @ObservedObject var model: OverlayModel
 
-    /// Nearly full screen height, so long answers rarely need scrolling.
-    private var maxAnswerHeight: CGFloat {
-        let screenHeight = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 900
-        return screenHeight - 140 // panel chrome + screen margins
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Header
@@ -22,6 +16,8 @@ struct ResultPanelView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.white.opacity(0.6))
                 Spacer()
+                fontSizeControl
+
                 if !model.isLoading && !model.answer.isEmpty {
                     Button {
                         NSPasteboard.general.clearContents()
@@ -43,6 +39,8 @@ struct ResultPanelView: View {
                 }
                 .buttonStyle(.plain)
             }
+            .background(WindowDragArea())
+            .help("Drag to move")
 
             if model.isLoading {
                 HStack(spacing: 8) {
@@ -57,25 +55,16 @@ struct ResultPanelView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 8)
             } else if !model.answer.isEmpty {
-                // Hidden copy gives the container the text's real height (clamped
-                // below), so the panel window grows with the answer; a ScrollView
-                // alone reports no intrinsic height and the window stays short.
-                Text(model.answer)
-                    .font(.system(size: 13))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .hidden()
-                    .overlay(
-                        ScrollView(.vertical, showsIndicators: true) {
-                            Text(model.answer)
-                                .font(.system(size: 13))
-                                .foregroundColor(.white)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    )
-                    .frame(maxHeight: maxAnswerHeight)
+                ScrollView(.vertical, showsIndicators: true) {
+                    Text(model.answer)
+                        .font(.system(size: model.answerFontSize, design: .rounded))
+                        .lineSpacing(max(3, model.answerFontSize * 0.2))
+                        .foregroundColor(.white)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .padding(14)
@@ -87,6 +76,76 @@ struct ResultPanelView: View {
                         .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
                 )
         )
-        .frame(width: 520)
+        .overlay(alignment: .bottomTrailing) {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 8, weight: .bold))
+                .foregroundColor(.white.opacity(0.24))
+                .padding(8)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(minWidth: 360, minHeight: 120)
+    }
+
+    private var fontSizeControl: some View {
+        HStack(spacing: 0) {
+            Button {
+                model.decreaseFontSize()
+            } label: {
+                Text("A−")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .frame(width: 27, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundColor(.white.opacity(0.58))
+            .disabled(!model.canDecreaseFontSize)
+            .help("Зменшити текст · \(Int(model.answerFontSize)) pt")
+            .accessibilityLabel("Зменшити розмір тексту")
+
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(width: 1, height: 14)
+
+            Button {
+                model.increaseFontSize()
+            } label: {
+                Text("A+")
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .frame(width: 27, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundColor(.white.opacity(0.72))
+            .disabled(!model.canIncreaseFontSize)
+            .help("Збільшити текст · \(Int(model.answerFontSize)) pt")
+            .accessibilityLabel("Збільшити розмір тексту")
+        }
+        .background(Color.white.opacity(0.06), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.07), lineWidth: 1)
+        )
+    }
+}
+
+/// Native drag surface behind the header. Header buttons remain clickable,
+/// while its empty area and title can be used to move the borderless panel.
+private struct WindowDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        DragView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class DragView: NSView {
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .openHand)
+        }
     }
 }

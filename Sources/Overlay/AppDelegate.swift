@@ -10,7 +10,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let trigger: () -> Void = {
             Task { @MainActor in
-                self.controller.startSelectionMode()
+                self.controller.performPrimaryAction()
             }
         }
 

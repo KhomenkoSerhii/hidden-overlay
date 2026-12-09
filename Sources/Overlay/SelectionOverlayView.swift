@@ -55,7 +55,7 @@ struct SelectionOverlayView: View {
                     onScan()
                 }) {
                     HStack(spacing: 8) {
-                        Label("Scan", systemImage: "viewfinder")
+                        Label(model.selectionActionTitle, systemImage: "viewfinder")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.white)
                         Text("⏎")
@@ -122,7 +122,9 @@ struct SelectionOverlayView: View {
                         Text("Drag to select area")
                             .font(.system(size: 14))
                             .foregroundColor(.white.opacity(0.7))
-                        Text("Right-click or Enter to scan · Esc to cancel")
+                        Text(model.selectionActionTitle == "Scan"
+                             ? "Right-click or Enter to scan · Esc to cancel"
+                             : "Right-click or Enter to save area · Esc to cancel")
                             .font(.system(size: 11))
                             .foregroundColor(.white.opacity(0.4))
                     }

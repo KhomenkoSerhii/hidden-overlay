@@ -1,48 +1,40 @@
 import AppKit
-import Carbon
 
 final class HotkeyManager {
-    private var hotKeyRef: EventHotKeyRef?
-    // Static because the Carbon callback is a C function pointer with no closure capture
-    private static var handler: (() -> Void)?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var isHotkeyPressed = false
+    private var handler: (() -> Void)?
 
-    // Default: Cmd + Shift + Space
-    func register(
-        keyCode: UInt32 = UInt32(kVK_Space),
-        modifiers: UInt32 = UInt32(cmdKey | shiftKey),
-        handler: @escaping () -> Void
-    ) {
-        HotkeyManager.handler = handler
+    // Modifier-only shortcut: Cmd + Shift.
+    func register(handler: @escaping () -> Void) {
+        self.handler = handler
 
-        var eventSpec = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            { _, _, _ -> OSStatus in
-                HotkeyManager.handler?()
-                return noErr
-            },
-            1,
-            &eventSpec,
-            nil,
-            nil
-        )
-
-        var hotKeyID = EventHotKeyID()
-        hotKeyID.signature = fourCharCode("OVL1")
-        hotKeyID.id = 1
-
-        RegisterEventHotKey(keyCode, modifiers, hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.handleModifierChange(event.modifierFlags)
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.handleModifierChange(event.modifierFlags)
+            return event
+        }
     }
 
     deinit {
-        if let ref = hotKeyRef { UnregisterEventHotKey(ref) }
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
     }
-}
 
-private func fourCharCode(_ s: String) -> FourCharCode {
-    s.utf8.prefix(4).reduce(0) { ($0 << 8) | FourCharCode($1) }
+    private func handleModifierChange(_ flags: NSEvent.ModifierFlags) {
+        let relevantFlags = flags.intersection([.command, .shift, .control, .option])
+        let hotkeyPressed = relevantFlags.contains([.command, .shift])
+            && !relevantFlags.contains(.control)
+            && !relevantFlags.contains(.option)
+
+        if hotkeyPressed && !isHotkeyPressed {
+            isHotkeyPressed = true
+            handler?()
+        } else if !hotkeyPressed {
+            isHotkeyPressed = false
+        }
+    }
 }

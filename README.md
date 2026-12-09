@@ -4,7 +4,7 @@ A macOS menu bar app that lets you select any region of your screen and get an i
 
 ## How it works
 
-1. Press **Cmd + Shift + Space** (or click the menu bar icon and choose Capture)
+1. Press **Cmd + Shift** (or click the menu bar icon and choose Capture)
 2. Drag to select the area of your screen containing the question
 3. Claude analyzes the screenshot and returns a concise answer in an overlay window
 
@@ -47,6 +47,14 @@ Grant these in **System Settings → Privacy & Security**.
 
 | Action | Shortcut |
 |--------|----------|
-| Start selection | Cmd + Shift + Space |
+| Screenshot mode: start selection | Cmd + Shift |
+| Live Area mode: analyze saved area | Cmd + Shift |
 
 The hotkey is registered globally and works while the app is running in the background.
+
+## Capture modes
+
+- **Screenshot** — draw a new region and analyze it immediately.
+- **Live Area** — select a region once, then use **Analyze Live Area** in the
+  menu bar or press **Cmd + Shift** to capture and analyze the latest contents
+  of that same region. Use **Set Live Area…** to choose a different region.

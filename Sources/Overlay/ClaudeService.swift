@@ -13,31 +13,29 @@ struct AIProvider {
     let keyPrefix: String
     let models: [String]
     let api: API
-    /// Model with a separate quota, tried automatically on rate limit.
+    /// Alternate model tried automatically on rate limit or missing-model errors.
     var fallbackModel: String? = nil
 
     static let all: [AIProvider] = [
         AIProvider(
             name: "Gemini",
             keyPrefix: "GEMINI_API_KEY",
-            models: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"],
+            models: ["gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
             api: .openAICompatible(endpoint: URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")!),
-            fallbackModel: "gemini-2.5-flash-lite"
+            fallbackModel: "gemini-3.5-flash-lite"
         ),
         AIProvider(
             name: "Groq",
             keyPrefix: "GROQ_API_KEY",
-            models: [
-                "meta-llama/llama-4-maverick-17b-128e-instruct",
-                "meta-llama/llama-4-scout-17b-16e-instruct",
-            ],
+            models: ["qwen/qwen3.6-27b"],
             api: .openAICompatible(endpoint: URL(string: "https://api.groq.com/openai/v1/chat/completions")!)
         ),
         AIProvider(
             name: "Claude",
             keyPrefix: "ANTHROPIC_API_KEY",
             models: ["claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"],
-            api: .anthropic
+            api: .anthropic,
+            fallbackModel: "claude-haiku-4-5"
         ),
     ]
 
@@ -63,22 +61,29 @@ final class ClaudeService {
 
     Response rules:
     - Multiple choice / quiz with variants (A/B/C/D, 1/2/3/4, etc.): reply with ONLY the correct variant label and the answer text. Example: "B) Photosynthesis". No explanation unless the question explicitly asks for one.
-    - Coding problem: include working code.
-    - Other questions: give a clear, direct answer.
+    - Coding problem: return only the working code unless an explanation is explicitly requested.
+    - Other questions: answer in one short sentence, with a maximum of 35 words.
 
     Important:
     - You are answering from knowledge, not performing tasks. If the question asks what a command, code snippet, or action WOULD produce, reason it out and state the expected result. Never reply that you cannot run commands or interact with the environment.
     - Never say the answer cannot be determined. If uncertain, pick the most likely option and answer with it, optionally adding "(likely)".
     - Ignore which option is highlighted or pre-selected on screen; determine the correct answer yourself.
 
-    Be concise. Do not restate the question or list wrong options.
+    Be extremely concise. Do not add an introduction, reasoning, caveats, a summary, restate the question, or list wrong options unless the user explicitly asks for those details.
     """
 
     func analyze(imageData: Data) async throws -> String {
         do {
             return try await analyze(imageData: imageData, model: model)
-        } catch ClaudeError.rateLimited where provider.fallbackModel != nil && model != provider.fallbackModel {
-            return try await analyze(imageData: imageData, model: provider.fallbackModel!)
+        } catch {
+            guard let fallbackModel = provider.fallbackModel,
+                  model != fallbackModel else { throw error }
+
+            let answer = try await analyze(imageData: imageData, model: fallbackModel)
+            // Keep using the model that recovered successfully instead of
+            // repeating the same failed request on every capture.
+            model = fallbackModel
+            return answer
         }
     }
 

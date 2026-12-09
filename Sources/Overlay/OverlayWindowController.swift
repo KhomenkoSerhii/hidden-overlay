@@ -5,19 +5,36 @@ import Combine
 @MainActor
 final class OverlayWindowController {
     let window: OverlayWindow
-    /// Small standalone window for the AI answer. Sized to fit the panel, so
-    /// everything outside it stays clickable in the underlying apps.
+    /// User-resizable standalone answer window. Everything outside it stays
+    /// clickable in the underlying apps.
     let panelWindow: OverlayWindow
     let model = OverlayModel()
     let capturer = ScreenCapturer()
     let claude: ClaudeService
     let menuBar: MenuBarManager
     private var cancellables = Set<AnyCancellable>()
+    private var selectionScreen: NSScreen?
+    private var panelTargetScreenFrame: CGRect?
+    private var panelTargetSelectionRect: CGRect?
+    private var captureMode: CaptureMode = .screenshot
+    private var isConfiguringLiveArea = false
+    private var liveAreaRect: CGRect?
+    private var liveAreaScreenFrame: CGRect?
+
+    private static let defaultPanelSize = CGSize(width: 520, height: 220)
+    private static let minimumPanelSize = CGSize(width: 360, height: 120)
+    private static let maximumPanelSize = CGSize(width: 1100, height: 900)
+    private static let panelWidthKey = "AnswerPanelWidth"
+    private static let panelHeightKey = "AnswerPanelHeight"
 
     /// Name of the env var currently supplying the API key.
     private var activeKeyName: String
 
     init() {
+        captureMode = CaptureMode(
+            rawValue: UserDefaults.standard.string(forKey: "CaptureMode") ?? ""
+        ) ?? .screenshot
+
         let savedProvider = UserDefaults.standard.string(forKey: "AIProvider")
         let provider = AIProvider.named(savedProvider ?? "") ?? AIProvider.all[0]
         let (keyName, apiKey) = Self.resolveKey(for: provider)
@@ -34,15 +51,23 @@ final class OverlayWindowController {
             backing: .buffered,
             defer: false
         )
+        // The fullscreen selection surface must consume drag gestures itself;
+        // otherwise AppKit moves the entire gray overlay window.
+        window.isMovable = false
+        window.isMovableByWindowBackground = false
         window.setFrame(screen.frame, display: false)
 
         panelWindow = OverlayWindow(
-            contentRect: CGRect(x: 0, y: 0, width: 520, height: 120),
-            styleMask: [.borderless],
+            contentRect: CGRect(origin: .zero, size: Self.savedPanelSize()),
+            styleMask: [.borderless, .resizable],
             backing: .buffered,
             defer: false
         )
+        panelWindow.isMovable = true
+        panelWindow.isMovableByWindowBackground = true
         panelWindow.ignoresMouseEvents = false
+        panelWindow.minSize = Self.minimumPanelSize
+        panelWindow.maxSize = Self.maximumPanelSize
 
         menuBar = MenuBarManager()
         refreshMenus()
@@ -70,6 +95,18 @@ final class OverlayWindowController {
             UserDefaults.standard.set(name, forKey: "AIModel.\(self.claude.provider.name)")
             self.refreshMenus()
         }
+        menuBar.onSelectMode = { [weak self] mode in
+            guard let self else { return }
+            self.captureMode = mode
+            UserDefaults.standard.set(mode.rawValue, forKey: "CaptureMode")
+            self.refreshMenus()
+            if mode == .liveArea && self.liveAreaRect == nil {
+                self.startSelectionMode(configuringLiveArea: true)
+            }
+        }
+        menuBar.onSetLiveArea = { [weak self] in
+            self?.startSelectionMode(configuringLiveArea: true)
+        }
 
         // Escape dismisses, Enter scans the current selection
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -79,9 +116,7 @@ final class OverlayWindowController {
                 return nil
             }
             if event.keyCode == 36, self.model.isSelecting { // Return — scan selection, or full screen if none
-                Task { @MainActor [weak self] in
-                    await self?.captureAndAnalyze()
-                }
+                self.handleSelectionAction()
                 return nil
             }
             return event
@@ -90,9 +125,7 @@ final class OverlayWindowController {
         // Right-click in selection mode also triggers a scan
         NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] event in
             guard let self, self.model.isSelecting, event.window === self.window else { return event }
-            Task { @MainActor [weak self] in
-                await self?.captureAndAnalyze()
-            }
+            self.handleSelectionAction()
             return nil
         }
     }
@@ -120,6 +153,7 @@ final class OverlayWindowController {
 
     private func refreshMenus() {
         let provider = claude.provider
+        menuBar.setCaptureMode(captureMode)
         menuBar.setProviders(names: AIProvider.all.map(\.name), active: provider.name)
         menuBar.setAPIKeys(names: Self.keyNames(for: provider), active: activeKeyName)
         menuBar.setModels(names: provider.models, active: claude.model)
@@ -127,9 +161,7 @@ final class OverlayWindowController {
 
     func setup() {
         let onScan: () -> Void = { [weak self] in
-            Task { @MainActor [weak self] in
-                await self?.captureAndAnalyze()
-            }
+            self?.handleSelectionAction()
         }
         let hostingView = NSHostingView(rootView: OverlayView(model: model, onScan: onScan))
         if #available(macOS 13.0, *) {
@@ -153,27 +185,73 @@ final class OverlayWindowController {
             }
             .store(in: &cancellables)
 
-        // Refit the panel window when its content changes
-        model.$answer
-            .combineLatest(model.$isLoading)
+        NotificationCenter.default.publisher(for: NSWindow.didResizeNotification, object: panelWindow)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _, _ in
-                guard let self, self.panelWindow.isVisible else { return }
-                self.fitPanelToContent()
-            }
+            .sink { [weak self] _ in self?.persistPanelSize() }
             .store(in: &cancellables)
     }
 
-    func startSelectionMode() {
-        model.startSelection()
-        let screen = NSScreen.main ?? NSScreen.screens[0]
+    func performPrimaryAction() {
+        switch captureMode {
+        case .screenshot:
+            startSelectionMode(configuringLiveArea: false)
+        case .liveArea:
+            guard let liveAreaRect,
+                  let screenFrame = liveAreaScreenFrame,
+                  let screen = NSScreen.screens.first(where: { $0.frame == screenFrame }) else {
+                startSelectionMode(configuringLiveArea: true)
+                return
+            }
+            Task { @MainActor [weak self] in
+                await self?.captureAndAnalyze(selectionRect: liveAreaRect, on: screen)
+            }
+        }
+    }
+
+    private func startSelectionMode(configuringLiveArea: Bool) {
+        let screen = Self.screenContainingMouse()
+        if selectionScreen?.frame != screen.frame {
+            model.lastSelectionRect = .zero
+        }
+        selectionScreen = screen
+        isConfiguringLiveArea = configuringLiveArea
+        model.startSelection(actionTitle: configuringLiveArea ? "Set Live Area" : "Scan")
         window.setFrame(screen.frame, display: true)
         window.ignoresMouseEvents = false
         window.orderFrontRegardless()
     }
 
-    func captureAndAnalyze() async {
+    private func handleSelectionAction() {
+        if isConfiguringLiveArea {
+            saveLiveArea()
+            return
+        }
+
         let rect = model.selectionRect.isEmpty ? nil : model.selectionRect
+        let screen = selectionScreen ?? window.screen ?? Self.screenContainingMouse()
+        Task { @MainActor [weak self] in
+            await self?.captureAndAnalyze(selectionRect: rect, on: screen)
+        }
+    }
+
+    private func saveLiveArea() {
+        let rect = model.selectionRect
+        guard !rect.isEmpty else {
+            NSSound.beep()
+            return
+        }
+
+        let screen = selectionScreen ?? window.screen ?? Self.screenContainingMouse()
+        liveAreaRect = rect
+        liveAreaScreenFrame = screen.frame
+        isConfiguringLiveArea = false
+        model.dismiss()
+        window.orderOut(nil)
+        window.ignoresMouseEvents = true
+        print("[live] saved area \(Int(rect.width))×\(Int(rect.height)) on screen \(screen.frame)")
+    }
+
+    private func captureAndAnalyze(selectionRect rect: CGRect?, on screen: NSScreen) async {
         model.isSelecting = false
         model.isLoading = true
         model.answer = ""
@@ -181,9 +259,10 @@ final class OverlayWindowController {
         // sharingType = .none causes the compositor to render the window as an opaque
         // black rectangle in CGWindowListCreateImage even when alphaValue = 0.
         // Ordering the window out removes it from the compositor stack entirely.
-        let screen = window.screen ?? NSScreen.main ?? NSScreen.screens[0]
         let screenFrame = screen.frame
         let scaleFactor = screen.backingScaleFactor
+        panelTargetScreenFrame = screenFrame
+        panelTargetSelectionRect = rect
         window.orderOut(nil)
         window.ignoresMouseEvents = true
 
@@ -200,7 +279,7 @@ final class OverlayWindowController {
         }
 
         do {
-            let answer = try await claude.analyze(imageData: imageData)
+            let answer = try await analyzeWithProviderFallback(imageData: imageData)
             model.answer = answer
         } catch {
             model.answer = "Error: \(error.localizedDescription)"
@@ -209,30 +288,125 @@ final class OverlayWindowController {
         model.isLoading = false
     }
 
+    /// First let the selected provider try its alternate model. If that still
+    /// fails for any reason, switch once to the next provider with a configured
+    /// key and retry. Limiting the provider switch to one prevents retry loops.
+    private func analyzeWithProviderFallback(imageData: Data) async throws -> String {
+        let originalProvider = claude.provider.name
+
+        do {
+            let answer = try await claude.analyze(imageData: imageData)
+            persistActiveModel()
+            return answer
+        } catch {
+            guard activateProviderFallback(after: originalProvider, error: error) else {
+                throw error
+            }
+
+            let answer = try await claude.analyze(imageData: imageData)
+            persistActiveModel()
+            return answer
+        }
+    }
+
+    /// Move to the next configured provider in menu order and persist it so
+    /// future captures do not immediately repeat the request that just failed.
+    private func activateProviderFallback(after originalProvider: String, error: Error) -> Bool {
+        guard claude.provider.name == originalProvider,
+              let originalIndex = AIProvider.all.firstIndex(where: { $0.name == originalProvider }) else {
+            return false
+        }
+
+        for offset in 1..<AIProvider.all.count {
+            let candidate = AIProvider.all[(originalIndex + offset) % AIProvider.all.count]
+            let (keyName, key) = Self.resolveKey(for: candidate)
+            guard !key.isEmpty else { continue }
+
+            claude.provider = candidate
+            claude.model = Self.resolveModel(for: candidate)
+            claude.apiKey = key
+            activeKeyName = keyName
+            UserDefaults.standard.set(candidate.name, forKey: "AIProvider")
+            refreshMenus()
+
+            print("[ai] \(originalProvider) failed (\(error.localizedDescription)); switched to \(candidate.name) (\(claude.model))")
+            return true
+        }
+
+        print("[ai] \(originalProvider) failed and no other configured provider is available")
+        return false
+    }
+
+    private func persistActiveModel() {
+        UserDefaults.standard.set(claude.model, forKey: "AIModel.\(claude.provider.name)")
+        refreshMenus()
+    }
+
     private func showPanel() {
-        fitPanelToContent()
+        positionPanelForLastCapture()
         panelWindow.orderFrontRegardless()
     }
 
-    /// Resize the panel window to its SwiftUI content and pin it to the
-    /// bottom-right corner of the screen (unless the user moved it).
-    private func fitPanelToContent() {
-        guard let hosting = panelWindow.contentView else { return }
-        hosting.layoutSubtreeIfNeeded()
-        var size = hosting.fittingSize
-        size.width = 520
-        size.height = max(size.height, 60)
-
-        let screen = panelWindow.screen ?? NSScreen.main ?? NSScreen.screens[0]
+    /// Put the answer on the display where the capture happened. Prefer just
+    /// below the selected region; if there is no room, place it above instead.
+    /// Full-screen captures fall back to the display's top-right.
+    private func positionPanelForLastCapture() {
+        let screen = panelTargetScreenFrame.flatMap { targetFrame in
+            NSScreen.screens.first(where: { $0.frame == targetFrame })
+        } ?? selectionScreen ?? Self.screenContainingMouse()
         let vf = screen.visibleFrame
-        let origin: CGPoint
-        if panelWindow.isVisible {
-            // Keep the top-left corner anchored so the panel grows downward-stable
-            origin = CGPoint(x: panelWindow.frame.minX, y: panelWindow.frame.maxY - size.height)
+        let size = CGSize(
+            width: min(panelWindow.frame.width, max(Self.minimumPanelSize.width, vf.width - 40)),
+            height: min(panelWindow.frame.height, max(Self.minimumPanelSize.height, vf.height - 40))
+        )
+
+        let proposedOrigin: CGPoint
+        if let selection = panelTargetSelectionRect, !selection.isEmpty {
+            let gap: CGFloat = 12
+            let selectionLeft = screen.frame.minX + selection.minX
+            let selectionTop = screen.frame.maxY - selection.minY
+            let selectionBottom = screen.frame.maxY - selection.maxY
+            let belowY = selectionBottom - gap - size.height
+            let aboveY = selectionTop + gap
+
+            proposedOrigin = CGPoint(
+                x: selectionLeft,
+                y: belowY >= vf.minY ? belowY : aboveY
+            )
         } else {
-            origin = CGPoint(x: vf.maxX - size.width - 20, y: vf.minY + 20)
+            proposedOrigin = CGPoint(x: vf.maxX - size.width - 20, y: vf.maxY - size.height - 20)
         }
+
+        let origin = CGPoint(
+            x: min(max(proposedOrigin.x, vf.minX), vf.maxX - size.width),
+            y: min(max(proposedOrigin.y, vf.minY), vf.maxY - size.height)
+        )
         panelWindow.setFrame(CGRect(origin: origin, size: size), display: true)
+    }
+
+    private static func screenContainingMouse() -> NSScreen {
+        let mouseLocation = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: {
+            NSMouseInRect(mouseLocation, $0.frame, false)
+        }) ?? NSScreen.main ?? NSScreen.screens[0]
+    }
+
+    private static func savedPanelSize() -> CGSize {
+        let defaults = UserDefaults.standard
+        let storedWidth = defaults.double(forKey: panelWidthKey)
+        let storedHeight = defaults.double(forKey: panelHeightKey)
+        let width = storedWidth > 0 ? storedWidth : defaultPanelSize.width
+        let height = storedHeight > 0 ? storedHeight : defaultPanelSize.height
+        return CGSize(
+            width: min(max(width, minimumPanelSize.width), maximumPanelSize.width),
+            height: min(max(height, minimumPanelSize.height), maximumPanelSize.height)
+        )
+    }
+
+    private func persistPanelSize() {
+        let size = panelWindow.frame.size
+        UserDefaults.standard.set(size.width, forKey: Self.panelWidthKey)
+        UserDefaults.standard.set(size.height, forKey: Self.panelHeightKey)
     }
 
     private func dismiss() {

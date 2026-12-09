@@ -9,7 +9,7 @@ final class OverlayWindow: NSPanel {
     ) {
         super.init(
             contentRect: contentRect,
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: style.union(.nonactivatingPanel),
             backing: .buffered,
             defer: false
         )
